@@ -1,4 +1,4 @@
-use crate::codec::AckFrame;
+use crate::codec::{AckDeltaEncoding, AckFrame};
 use crate::error::Result;
 use crate::ranges::RangeSet;
 use std::ops::Range;
@@ -14,6 +14,10 @@ pub struct AckState {
     largest_observed_at_micros: u64,
     ack_pending: bool,
     maximum_encoded_ranges: usize,
+    /// Until a peer advertises delta support every frame stays legacy.
+    delta_negotiated: bool,
+    /// Compact-field width exponent agreed for this connection.
+    width_shift: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -32,7 +36,27 @@ impl AckState {
             largest_observed_at_micros: 0,
             ack_pending: false,
             maximum_encoded_ranges,
+            delta_negotiated: false,
+            width_shift: crate::codec::DEFAULT_WIDTH_SHIFT,
         }
+    }
+
+    /// Records the peer's ACK mode advertisement.  Mode 1 enables delta
+    /// encoding with the peer's preferred width; mode 0 restores the legacy
+    /// absolute representation.
+    pub fn negotiate_delta(&mut self, enabled: bool, width_shift: u64) {
+        self.delta_negotiated = enabled;
+        if enabled {
+            self.width_shift = width_shift;
+        }
+    }
+
+    pub fn delta_enabled(&self) -> bool {
+        self.delta_negotiated
+    }
+
+    pub fn width_shift(&self) -> u64 {
+        self.width_shift
     }
 
     pub fn observe(&mut self, packet_number: u64, now_micros: u64) -> Result<bool> {
@@ -71,6 +95,13 @@ impl AckState {
         Some(AckFrame {
             delay_micros,
             ranges: self.received.capped_recent(self.maximum_encoded_ranges),
+            encoding: if self.delta_negotiated {
+                AckDeltaEncoding::Delta {
+                    width_shift: self.width_shift,
+                }
+            } else {
+                AckDeltaEncoding::Absolute
+            },
         })
     }
 

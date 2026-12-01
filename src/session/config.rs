@@ -1,3 +1,4 @@
+use crate::codec::DEFAULT_WIDTH_SHIFT;
 use crate::MAX_DATAGRAM_SIZE;
 
 #[derive(Clone, Debug)]
@@ -12,6 +13,10 @@ pub struct SessionConfig {
     pub maximum_ack_ranges: usize,
     pub maximum_datagram_size: usize,
     pub initial_rtt_micros: u64,
+    /// Enables the negotiable delta-compressed ACK frame.  The legacy absolute
+    /// frame remains the default until both peers advertise support.
+    pub enable_delta_ack: bool,
+    pub delta_ack_width_shift: u64,
 }
 
 impl Default for SessionConfig {
@@ -27,6 +32,8 @@ impl Default for SessionConfig {
             maximum_ack_ranges: 32,
             maximum_datagram_size: MAX_DATAGRAM_SIZE,
             initial_rtt_micros: 100_000,
+            enable_delta_ack: true,
+            delta_ack_width_shift: DEFAULT_WIDTH_SHIFT,
         }
     }
 }

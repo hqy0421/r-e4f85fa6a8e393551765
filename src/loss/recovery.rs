@@ -252,10 +252,7 @@ mod tests {
         }
         let outcome = recovery
             .on_ack(
-                &AckFrame {
-                    delay_micros: 0,
-                    ranges: vec![4..6],
-                },
+                &AckFrame::absolute(0, vec![4..6]),
                 100,
             )
             .unwrap();
@@ -276,10 +273,7 @@ mod tests {
         }
         let outcome = recovery
             .on_ack(
-                &AckFrame {
-                    delay_micros: 0,
-                    ranges: vec![0..1, 4..5],
-                },
+                &AckFrame::absolute(0, vec![0..1, 4..5]),
                 100,
             )
             .unwrap();

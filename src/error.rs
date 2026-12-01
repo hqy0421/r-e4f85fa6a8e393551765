@@ -13,6 +13,7 @@ pub enum ProtocolError {
     FrameLimitExceeded,
     InvalidRange { start: u64, end: u64 },
     RangeLimitExceeded,
+    UnknownAckMode(u64),
     FlowControl {
         scope: &'static str,
         attempted: u64,
@@ -56,6 +57,7 @@ impl Display for ProtocolError {
             Self::FrameLimitExceeded => write!(f, "packet frame limit exceeded"),
             Self::InvalidRange { start, end } => write!(f, "invalid range {start}..{end}"),
             Self::RangeLimitExceeded => write!(f, "range limit exceeded"),
+            Self::UnknownAckMode(mode) => write!(f, "unknown acknowledgement mode {mode}"),
             Self::FlowControl {
                 scope,
                 attempted,

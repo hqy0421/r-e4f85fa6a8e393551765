@@ -36,5 +36,14 @@ The client accepts `--drop 1,3` to discard selected outbound packet numbers. The
 
 `fixtures/v1-stream-packet.hex` stores the exact bytes of a real legacy packet generated through the production v1 encoder; the compatibility test decodes those bytes with the normal packet decoder. Version two length-prefixes every frame so unknown or malformed boundaries cannot consume the following control frame. The test suite also exposes deterministic loss, duplicate overlap, conflicting overlap, flow-limit, half-close, reset and connection-close paths.
 
+### Negotiable delta acknowledgements
+
+A sparse acknowledgement history used to repeat an absolute start for every range. Version two adds two length-prefixed frames while keeping the legacy `ACK` (tag `0x02`) byte-for-byte unchanged and always readable:
+
+- `ACK_MODE` (tag `0x16`) negotiates support. An endpoint emits legacy ACKs until it sees a peer advertisement, answers it once, and only then switches. A mode-0 (legacy-only) answer is honoured, so such a peer never receives a frame it cannot parse.
+- `ACK_DELTA` (tag `0x03`) keeps the first range absolute and describes every later range by the one-based gap from the previous range plus its length. Each gap/length integer is a self-delimiting compact value: one byte when it fits in seven bits, an explicit two- or four-byte width prefix for larger values, and a canonical variable-integer escape for anything beyond the negotiated width. Large gaps therefore never truncate, and small values are never padded up to the negotiated field width, so the delta frame is never larger than the legacy equivalent.
+
+Compact values and variable integers each have one shortest canonical form, so a given range set under a negotiated width has exactly one byte representation. Reversed, adjacent, overlapping or arithmetic-overflowing ranges are rejected during decode before any in-flight loss state is touched. Both ACK tags decode into the same `AckFrame`, so legacy capture replay and live delta traffic drive identical acknowledged-packet and retransmission decisions. The new frames only appear inside version-two packets; a version-one decoder rejects their tags as unknown rather than losing frame boundaries.
+
 The transport is intentionally scoped to a private loopback product. It is not a secure Internet protocol: it has no cryptographic authentication, congestion controller, path MTU discovery or NAT traversal.
 

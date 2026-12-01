@@ -1,9 +1,12 @@
+use crate::codec::ackdelta::{decode_delta_body, encode_delta_body};
 use crate::codec::varint::{decode_varint, encode_varint};
 use crate::error::{ProtocolError, Result};
 use std::ops::Range;
 
 const TAG_PING: u8 = 0x01;
 const TAG_ACK: u8 = 0x02;
+const TAG_ACK_DELTA: u8 = 0x03;
+const TAG_ACK_MODE: u8 = 0x16;
 const TAG_OPEN: u8 = 0x10;
 const TAG_STREAM: u8 = 0x11;
 const TAG_MAX_DATA: u8 = 0x12;
@@ -12,11 +15,45 @@ const TAG_RESET_STREAM: u8 = 0x14;
 const TAG_STOP_SENDING: u8 = 0x15;
 const TAG_CONNECTION_CLOSE: u8 = 0x1c;
 
+/// Wire representation chosen for an acknowledgement.  Legacy absolute ranges
+/// stay available so an endpoint that never received an `AckMode` offer keeps
+/// emitting byte-for-byte compatible frames.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AckDeltaEncoding {
+    /// Legacy TAG_ACK: every range is an absolute start plus length.
+    Absolute,
+    /// TAG_ACK_DELTA: gap/length pairs with negotiated compact field widths.
+    Delta { width_shift: u64 },
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AckFrame {
     pub delay_micros: u64,
     /// Half-open packet number ranges in ascending order.
     pub ranges: Vec<Range<u64>>,
+    /// Encoding used when this frame is written.  Decoded frames remember
+    /// which representation their bytes used.
+    pub encoding: AckDeltaEncoding,
+}
+
+impl AckFrame {
+    /// Builds a frame using the legacy absolute encoding.
+    pub fn absolute(delay_micros: u64, ranges: Vec<Range<u64>>) -> Self {
+        Self {
+            delay_micros,
+            ranges,
+            encoding: AckDeltaEncoding::Absolute,
+        }
+    }
+}
+
+/// Negotiation frame.  `mode` 0 means the endpoint only reads and writes the
+/// legacy absolute ACK; mode 1 additionally supports delta ACKs and proposes
+/// `preferred_width_shift` as the compact-field width exponent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AckModeFrame {
+    pub mode: u64,
+    pub preferred_width_shift: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -31,6 +68,7 @@ pub struct StreamFrame {
 pub enum Frame {
     Ping,
     Ack(AckFrame),
+    AckMode(AckModeFrame),
     OpenStream { stream_id: u64 },
     Stream(StreamFrame),
     MaxData { maximum: u64 },
@@ -82,14 +120,28 @@ impl Frame {
     fn encode_body(&self, body: &mut Vec<u8>) -> u8 {
         match self {
             Self::Ping => TAG_PING,
-            Self::Ack(ack) => {
-                encode_varint(ack.delay_micros, body);
-                encode_varint(ack.ranges.len() as u64, body);
-                for range in &ack.ranges {
-                    encode_varint(range.start, body);
-                    encode_varint(range.end - range.start, body);
+            Self::Ack(ack) => match ack.encoding {
+                AckDeltaEncoding::Absolute => {
+                    encode_varint(ack.delay_micros, body);
+                    encode_varint(ack.ranges.len() as u64, body);
+                    for range in &ack.ranges {
+                        encode_varint(range.start, body);
+                        encode_varint(range.end - range.start, body);
+                    }
+                    TAG_ACK
                 }
-                TAG_ACK
+                AckDeltaEncoding::Delta { width_shift } => {
+                    // Negotiation guarantees this only errors on a local
+                    // programming mistake; surface it as a panic-free empty tag.
+                    encode_delta_body(ack.delay_micros, &ack.ranges, width_shift, body)
+                        .expect("validated delta ack ranges and width");
+                    TAG_ACK_DELTA
+                }
+            },
+            Self::AckMode(mode) => {
+                encode_varint(mode.mode, body);
+                encode_varint(mode.preferred_width_shift, body);
+                TAG_ACK_MODE
             }
             Self::OpenStream { stream_id } => {
                 encode_varint(*stream_id, body);
@@ -162,6 +214,11 @@ impl Frame {
         let tag = *input
             .get(*cursor)
             .ok_or(ProtocolError::Truncated("legacy frame tag"))?;
+        if tag == TAG_ACK_DELTA || tag == TAG_ACK_MODE {
+            // A legacy decoder cannot self-delimit these bodies; they must only
+            // appear in length-prefixed version two packets.
+            return Err(ProtocolError::UnknownFrame(tag));
+        }
         *cursor += 1;
         Self::decode_body(tag, input, cursor)
     }
@@ -192,6 +249,33 @@ impl Frame {
                 Ok(Self::Ack(AckFrame {
                     delay_micros,
                     ranges,
+                    encoding: AckDeltaEncoding::Absolute,
+                }))
+            }
+            TAG_ACK_DELTA => {
+                let (delay_micros, width_shift, ranges) = decode_delta_body(input, cursor)?;
+                Ok(Self::Ack(AckFrame {
+                    delay_micros,
+                    ranges,
+                    encoding: AckDeltaEncoding::Delta { width_shift },
+                }))
+            }
+            TAG_ACK_MODE => {
+                let mode = decode_varint(input, cursor)?;
+                let preferred_width_shift = decode_varint(input, cursor)?;
+                if mode > 1 {
+                    return Err(ProtocolError::UnknownAckMode(mode));
+                }
+                if mode == 1
+                    && !crate::codec::SUPPORTED_WIDTH_SHIFTS.contains(&preferred_width_shift)
+                {
+                    return Err(ProtocolError::InvalidCapture(format!(
+                        "unsupported ack delta width shift {preferred_width_shift}"
+                    )));
+                }
+                Ok(Self::AckMode(AckModeFrame {
+                    mode,
+                    preferred_width_shift,
                 }))
             }
             TAG_OPEN => Ok(Self::OpenStream {
@@ -273,9 +357,10 @@ mod tests {
     fn every_v2_frame_round_trips() {
         for frame in [
             Frame::Ping,
-            Frame::Ack(AckFrame {
-                delay_micros: 17,
-                ranges: vec![1..3, 8..12],
+            Frame::Ack(AckFrame::absolute(17, vec![1..3, 8..12])),
+            Frame::AckMode(AckModeFrame {
+                mode: 1,
+                preferred_width_shift: 1,
             }),
             Frame::OpenStream { stream_id: 7 },
             Frame::Stream(StreamFrame {
@@ -307,4 +392,3 @@ mod tests {
         }
     }
 }
-

@@ -1,4 +1,4 @@
-use crate::codec::{Frame, Packet, StreamFrame};
+use crate::codec::{AckModeFrame, Frame, Packet, StreamFrame};
 use crate::error::{ProtocolError, Result};
 use crate::flow::{ConnectionSendFlow, ReceiveCredit};
 use crate::loss::{LossRecovery, SentFrame, SentPacket};
@@ -53,10 +53,27 @@ pub struct Connection {
     stream_round_robin: VecDeque<u64>,
     events: VecDeque<ConnectionEvent>,
     stats: ConnectionStats,
+    /// True until the peer's first ACK-mode advertisement settles the
+    /// negotiation.  While true, a lost offer is retransmitted like any other
+    /// in-flight control frame.
+    ack_mode_pending: bool,
+    /// False until the first peer ACK-mode advertisement has been answered,
+    /// so the answer is emitted exactly once.
+    ack_mode_peer_seen: bool,
 }
 
 impl Connection {
     pub fn new(id: u64, config: SessionConfig) -> Self {
+        let mut control_queue = VecDeque::new();
+        let ack_mode_pending = if config.enable_delta_ack {
+            control_queue.push_back(Frame::AckMode(AckModeFrame {
+                mode: 1,
+                preferred_width_shift: config.delta_ack_width_shift,
+            }));
+            true
+        } else {
+            false
+        };
         Self {
             id,
             next_packet_number: 0,
@@ -77,10 +94,12 @@ impl Connection {
             ),
             loss: LossRecovery::new(config.initial_rtt_micros),
             state: ConnectionState::Active,
-            control_queue: VecDeque::new(),
+            control_queue,
             stream_round_robin: VecDeque::new(),
             events: VecDeque::new(),
             stats: ConnectionStats::default(),
+            ack_mode_pending,
+            ack_mode_peer_seen: false,
             config,
         }
     }
@@ -388,6 +407,44 @@ impl Connection {
                 }
                 Ok(())
             }
+            Frame::AckMode(mode) => {
+                let enabled = mode.mode == 1;
+                if enabled
+                    && !crate::codec::SUPPORTED_WIDTH_SHIFTS
+                        .contains(&mode.preferred_width_shift)
+                {
+                    return Err(ProtocolError::InvalidCapture(format!(
+                        "peer proposed unsupported ack delta width shift {}",
+                        mode.preferred_width_shift
+                    )));
+                }
+                self.ack_state
+                    .negotiate_delta(enabled, mode.preferred_width_shift);
+
+                // The peer's first advertisement gets exactly one answer
+                // carrying this endpoint's own capabilities; later repeats only
+                // confirm the already-settled negotiation.
+                if !self.ack_mode_peer_seen {
+                    let answer = if self.config.enable_delta_ack {
+                        Frame::AckMode(AckModeFrame {
+                            mode: 1,
+                            preferred_width_shift: self.config.delta_ack_width_shift,
+                        })
+                    } else {
+                        Frame::AckMode(AckModeFrame {
+                            mode: 0,
+                            preferred_width_shift: 0,
+                        })
+                    };
+                    self.control_queue.push_back(answer);
+                    self.ack_mode_peer_seen = true;
+                }
+                // Any advertisement, mode 0 included, settles the outstanding
+                // offer so the local offer stops being retransmitted and
+                // legacy-only peers never receive delta frames.
+                self.ack_mode_pending = false;
+                Ok(())
+            }
             Frame::OpenStream { stream_id } => {
                 self.ensure_recv_stream(stream_id);
                 self.events
@@ -501,12 +558,18 @@ impl Connection {
                 fin,
             } => self.ensure_send_stream(stream_id).on_lost(range, fin),
             SentFrame::Control { key } => {
-                if key != "ack" {
-                    // Control frames are idempotent absolute updates. Recreate
-                    // only frames whose semantic payload is encoded in the key.
-                    if let Some(frame) = parse_control_key(&key) {
-                        self.control_queue.push_back(frame);
-                    }
+                if key == "ack" {
+                    return Ok(());
+                }
+                // A settled negotiation must not be reopened by a late loss
+                // notification for the original offer packet.
+                if key.starts_with("ack-mode:") && !self.ack_mode_pending {
+                    return Ok(());
+                }
+                // Control frames are idempotent absolute updates. Recreate
+                // only frames whose semantic payload is encoded in the key.
+                if let Some(frame) = parse_control_key(&key) {
+                    self.control_queue.push_back(frame);
                 }
                 Ok(())
             }
@@ -539,6 +602,7 @@ fn control_key(frame: &Frame) -> String {
     match frame {
         Frame::Ping => "ping".into(),
         Frame::Ack(_) => "ack".into(),
+        Frame::AckMode(mode) => format!("ack-mode:{}:{}", mode.mode, mode.preferred_width_shift),
         Frame::OpenStream { stream_id } => format!("open:{stream_id}"),
         Frame::MaxData { maximum } => format!("max-data:{maximum}"),
         Frame::MaxStreamData { stream_id, maximum } => {
@@ -559,6 +623,10 @@ fn parse_control_key(key: &str) -> Option<Frame> {
     let mut parts = key.split(':');
     match parts.next()? {
         "ping" => Some(Frame::Ping),
+        "ack-mode" => Some(Frame::AckMode(AckModeFrame {
+            mode: parts.next()?.parse().ok()?,
+            preferred_width_shift: parts.next()?.parse().ok()?,
+        })),
         "open" => Some(Frame::OpenStream {
             stream_id: parts.next()?.parse().ok()?,
         }),
